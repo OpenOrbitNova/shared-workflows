@@ -1,0 +1,120 @@
+name: Reusable PR Checks
+
+on:
+  workflow_call:
+    inputs:
+      env_file:
+        description: 'Optional env file to copy to .env before building (e.g. app-uat.env)'
+        required: false
+        type: string
+        default: ''
+      enable_mongodb_cache:
+        description: 'Cache and pre-warm mongodb-memory-server binary for tests'
+        required: false
+        type: boolean
+        default: false
+      test_env_json:
+        description: 'Optional JSON object of environment variables to export during npm test'
+        required: false
+        type: string
+        default: ''
+
+jobs:
+  branch-policy:
+    name: Branch Flow Policy
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Enforce source and target branch policy
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          HEAD_REF: ${{ github.head_ref }}
+        run: |
+          echo "Checking PR branch flow: $HEAD_REF -> $BASE_REF"
+
+          if [ "$BASE_REF" = "master" ]; then
+            if [ "$HEAD_REF" != "Release" ]; then
+              echo "::error::Only 'Release' can be merged into 'master' (attempted from '$HEAD_REF')."
+              exit 1
+            fi
+          elif [[ "$BASE_REF" =~ ^Release(-.+)?$ ]]; then
+            if [[ ! "$HEAD_REF" =~ ^[Dd]evelopment(-.+)?$ ]]; then
+              echo "::error::Only 'Development' or 'Development-*' branches can be merged into '$BASE_REF' (attempted from '$HEAD_REF')."
+              exit 1
+            fi
+          fi
+
+          echo "Branch flow policy passed: $HEAD_REF -> $BASE_REF"
+
+  test-and-build:
+    name: Test & Build
+    if: github.base_ref == 'master' || github.base_ref == 'Release' || startsWith(github.base_ref, 'Release-')
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Cache MongoDB binary for tests
+        if: inputs.enable_mongodb_cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/mongodb-binaries
+          key: ${{ runner.os }}-mongodb-memory-server-7.0.24
+
+      - name: Install dependencies
+        run: |
+          if [ ! -f package.json ]; then
+            echo "No package.json found — skipping npm install."
+            exit 0
+          fi
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install
+          fi
+
+      - name: Pre-warm MongoDB test binary
+        if: inputs.enable_mongodb_cache
+        run: |
+          if [ -f package.json ]; then
+            node -e "const { MongoMemoryServer } = require('mongodb-memory-server'); MongoMemoryServer.create().then(s => s.stop());"
+          fi
+
+      - name: Export test environment variables
+        if: inputs.test_env_json != ''
+        env:
+          TEST_ENV_JSON: ${{ inputs.test_env_json }}
+        run: |
+          node -e '
+            const fs = require("fs");
+            const obj = JSON.parse(process.env.TEST_ENV_JSON);
+            const lines = Object.entries(obj).map(([k, v]) => `${k}=${String(v).replace(/\r?\n/g, " ")}`);
+            fs.appendFileSync(process.env.GITHUB_ENV, lines.join("\n") + "\n");
+          '
+
+      - name: Run tests
+        run: |
+          if [ -f package.json ] && node -e "const p=require('./package.json'); process.exit(p.scripts?.test ? 0 : 1)"; then
+            npm test
+          else
+            echo "No test script — skipping npm test."
+          fi
+
+      - name: Build project
+        env:
+          ENV_FILE: ${{ inputs.env_file }}
+        run: |
+          if [ -n "$ENV_FILE" ] && [ -f "$ENV_FILE" ]; then
+            cp "$ENV_FILE" .env
+          fi
+          if [ -f package.json ] && node -e "const p=require('./package.json'); process.exit(p.scripts?.build ? 0 : 1)"; then
+            npm run build
+          else
+            echo "No build script — skipping npm build."
+          fi

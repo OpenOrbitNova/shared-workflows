@@ -1,0 +1,18 @@
+name: Validate Workflows
+
+on:
+  pull_request:
+    branches:
+      - master
+
+jobs:
+  validate-yaml:
+    name: Validate Workflow YAML
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate YAML syntax
+        run: python3 -c "import glob, yaml; [yaml.safe_load(open(f)) for f in glob.glob('.github/workflows/*.yml')]; print('All workflow YAML files are valid.')"
